@@ -426,9 +426,9 @@ bool drawBitmapFontText(JNIEnv *env, const char *text, int x, int y, pixel::nati
 	int glyphH = static_cast<int>(16.0f * scale + 0.5f);
 	if (glyphW < 1) glyphW = 1;
 	if (glyphH < 1) glyphH = 1;
-	if (!setPaintFill(env, color, alpha)) return false;
-
-	const auto &font = gea::framework::graphics::FontRegistry::bitmap8x16();
+	// Coverage is quantized to 16 levels so a glyph costs a few paint changes
+	// instead of one per distinct edge value.
+	int paintLevel = -1;
 	int penX = x;
 	for (const char *p = text; *p; ++p) {
 		if (*p == '\n') {
@@ -436,29 +436,26 @@ bool drawBitmapFontText(JNIEnv *env, const char *text, int x, int y, pixel::nati
 			y += glyphH;
 			continue;
 		}
-		const std::uint8_t *glyph = font.glyphRows(*p);
-		for (int row = 0; row < 16; row++) {
-			const std::uint8_t bits = glyph[row];
-			if (!bits) continue;
-			const int y0 = y + row * glyphH / 16;
-			const int y1 = y + (row + 1) * glyphH / 16;
-			if (y1 <= y0) continue;
-			int runStart = -1;
-			for (int col = 0; col <= 8; col++) {
-				const bool lit = col < 8 && (bits & (0x80 >> col));
-				if (lit) {
-					if (runStart < 0) runStart = col;
-					continue;
+		const gea::framework::graphics::DefaultFont::Cell cell(static_cast<unsigned char>(*p), glyphW, glyphH);
+		const std::uint8_t *coverage = cell.rows();
+		for (int row = 0; coverage && row < glyphH; row++) {
+			const std::uint8_t *line = coverage + row * glyphW;
+			for (int col = 0; col < glyphW;) {
+				const int level = line[col] >> 4;
+				int end = col + 1;
+				while (end < glyphW && (line[end] >> 4) == level) end++;
+				if (level > 0) {
+					if (level != paintLevel) {
+						const int runAlpha = (alpha * (level * 17)) / 255;
+						if (!setPaintFill(env, color, static_cast<std::uint8_t>(runAlpha))) return false;
+						paintLevel = level;
+					}
+					if (!drawCanvasRect(env, static_cast<float>(penX + col), static_cast<float>(y + row),
+					                    static_cast<float>(end - col), 1.0f)) {
+						return false;
+					}
 				}
-				if (runStart < 0) continue;
-				const int x0 = penX + runStart * glyphW / 8;
-				const int x1 = penX + col * glyphW / 8;
-				runStart = -1;
-				if (x1 <= x0) continue;
-				if (!drawCanvasRect(env, static_cast<float>(x0), static_cast<float>(y0),
-				                    static_cast<float>(x1 - x0), static_cast<float>(y1 - y0))) {
-					return false;
-				}
+				col = end;
 			}
 		}
 		penX += glyphW;
