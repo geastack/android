@@ -87,6 +87,25 @@ activity is in the background. The WebSocket client supports text frames and
 the native host can queue binary audio frames using OkHttp. The HTTP server
 adapts requests from NanoHTTPD to the app's Gea HTTP handler.
 
+`LocalNotifications` posts on one high-importance channel. On Android 13+ it
+asks for `POST_NOTIFICATIONS` (once the system stops prompting,
+`requestPermission()` opens the app's notification settings instead). A delayed
+`post()` needs no exact-alarm permission: it is armed on a main-thread handler
+and an inexact `AlarmManager` alarm, and whichever fires first shows it, so it
+arrives on time while the app runs and still arrives if the process was killed.
+
+`NotificationRelay` (forwarding phone notifications to a Relay device over BLE,
+see `examples/apps/notification-center/relay/PROTOCOL.md` in the examples repo) is opt-in: set
+`gea.targets.android.notificationRelay` to `true` to declare its
+`NotificationListenerService`, its `connectedDevice` foreground service, the
+companion-device presence service and the Bluetooth and companion permissions.
+Without it `NotificationRelay.supported()` is false. The forwarding runs in
+those Java services, not in the app's frame loop, so it continues with the app
+closed and the phone locked; it logs every protocol message it encodes as hex
+under the `GeaRelay` logcat tag. Sideloaded on Android 13+, the app's
+notification-access switch is a restricted setting: App info, the overflow
+menu, Allow restricted settings.
+
 Android-specific C and C++ sources can be listed in `gea.targets.android.nativeSources`.
 The target also loads an optional `android/geatsc-native-plugin.mjs` and compiles
 optional `android/*.java` sources, replacing `@PACKAGE@` with the generated

@@ -1,0 +1,218 @@
+package @PACKAGE@;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.service.notification.StatusBarNotification;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+// LocalNotifications on Android: NotificationManager on one channel, the
+// POST_NOTIFICATIONS runtime permission on API 33+, and delayed delivery
+// without the exact-alarm permission. A delayed post is armed twice: a main
+// thread Handler (on time while the process lives) and an inexact
+// AlarmManager alarm (survives the process being killed). Whichever fires
+// first claims the pending entry in SharedPreferences, so it shows once.
+final class GeaNativeLocalNotifications {
+  static final int PERMISSION_REQUEST = 716;
+  static final String TAG = "gea-local";
+  private static final String CHANNEL = "gea_local_notifications";
+  private static final String PREFS = "gea_local_notifications";
+  private static final Handler main = new Handler(Looper.getMainLooper());
+
+  private GeaNativeLocalNotifications() {}
+
+  private static Context context() { return GeaNativeBridge.applicationContext(); }
+
+  private static SharedPreferences prefs(Context context) {
+    return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+  }
+
+  // "granted", "denied", "undetermined"; the driver maps a missing context to
+  // "unsupported".
+  static byte[] permission() {
+    Context context = context();
+    return (context == null ? "unsupported" : permission(context)).getBytes(StandardCharsets.UTF_8);
+  }
+
+  static String permission(Context context) {
+    NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+    boolean enabled = manager == null || manager.areNotificationsEnabled();
+    if (Build.VERSION.SDK_INT < 33) return enabled ? "granted" : "denied";
+    if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+      return enabled ? "granted" : "denied";
+    }
+    return prefs(context).getBoolean("asked", false) ? "denied" : "undetermined";
+  }
+
+  static void requestPermission() {
+    main.post(new Runnable() {
+      @Override public void run() {
+        Activity activity = MainActivity.current;
+        Context context = context();
+        if (context == null) return;
+        String state = permission(context);
+        if (state.equals("granted")) return;
+        boolean asked = prefs(context).getBoolean("asked", false);
+        if (Build.VERSION.SDK_INT >= 33 && activity != null
+          && (!asked || activity.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))
+          && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+          prefs(context).edit().putBoolean("asked", true).apply();
+          activity.requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, PERMISSION_REQUEST);
+          return;
+        }
+        // The system will not prompt again (or there is no prompt below API
+        // 33): the app's notification settings are the only way to grant it.
+        Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+          .putExtra(Settings.EXTRA_APP_PACKAGE, context.getPackageName());
+        if (activity == null) settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+          (activity != null ? activity : context).startActivity(settings);
+        } catch (RuntimeException ignored) {
+        }
+      }
+    });
+  }
+
+  static void permissionResult(int request, int[] grants) {
+    // The answer is read back through permission(); nothing to keep here.
+  }
+
+  static double post(byte[] titleBytes, byte[] bodyBytes, double delaySeconds) {
+    final Context context = context();
+    if (context == null || !permission(context).equals("granted")) return 0;
+    final String title = new String(titleBytes, StandardCharsets.UTF_8);
+    final String body = new String(bodyBytes, StandardCharsets.UTF_8);
+    final int id;
+    synchronized (GeaNativeLocalNotifications.class) {
+      SharedPreferences prefs = prefs(context);
+      int next = prefs.getInt("nextId", 1);
+      id = next;
+      prefs.edit().putInt("nextId", next >= 0x7ffffff0 ? 1 : next + 1).commit();
+    }
+    if (!(delaySeconds > 0)) {
+      show(context, id, title, body);
+      return id;
+    }
+    long delayMs = (long) Math.ceil(delaySeconds * 1000.0);
+    synchronized (GeaNativeLocalNotifications.class) {
+      SharedPreferences prefs = prefs(context);
+      try {
+        JSONObject pending = new JSONObject(prefs.getString("pending", "{}"));
+        pending.put(String.valueOf(id), new JSONObject().put("title", title).put("body", body));
+        prefs.edit().putString("pending", pending.toString()).commit();
+      } catch (JSONException error) {
+        return 0;
+      }
+    }
+    main.postAtTime(new Runnable() {
+      @Override public void run() { fire(context, id); }
+    }, token(id), SystemClock.uptimeMillis() + delayMs);
+    AlarmManager alarms = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+    if (alarms != null) {
+      alarms.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, alarmIntent(context, id));
+    }
+    return id;
+  }
+
+  static void cancelAll() {
+    Context context = context();
+    if (context == null) return;
+    AlarmManager alarms = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+    synchronized (GeaNativeLocalNotifications.class) {
+      SharedPreferences prefs = prefs(context);
+      try {
+        JSONObject pending = new JSONObject(prefs.getString("pending", "{}"));
+        for (java.util.Iterator<String> it = pending.keys(); it.hasNext();) {
+          int id = Integer.parseInt(it.next());
+          main.removeCallbacksAndMessages(token(id));
+          if (alarms != null) alarms.cancel(alarmIntent(context, id));
+        }
+      } catch (JSONException | NumberFormatException ignored) {
+      }
+      prefs.edit().putString("pending", "{}").commit();
+    }
+    NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+    if (manager == null) return;
+    // Only this API's notifications: a foreground service notification (the
+    // Relay link, say) belongs to someone else.
+    for (StatusBarNotification active : manager.getActiveNotifications()) {
+      if (TAG.equals(active.getTag())) manager.cancel(TAG, active.getId());
+    }
+  }
+
+  // Delivers a pending notification unless the other timer already did.
+  static void fire(Context context, int id) {
+    String title;
+    String body;
+    synchronized (GeaNativeLocalNotifications.class) {
+      SharedPreferences prefs = prefs(context);
+      try {
+        JSONObject pending = new JSONObject(prefs.getString("pending", "{}"));
+        JSONObject entry = pending.optJSONObject(String.valueOf(id));
+        if (entry == null) return;
+        pending.remove(String.valueOf(id));
+        prefs.edit().putString("pending", pending.toString()).commit();
+        title = entry.optString("title");
+        body = entry.optString("body");
+      } catch (JSONException error) {
+        return;
+      }
+    }
+    main.removeCallbacksAndMessages(token(id));
+    AlarmManager alarms = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+    if (alarms != null) alarms.cancel(alarmIntent(context, id));
+    show(context, id, title, body);
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void show(Context context, int id, String title, String body) {
+    NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+    if (manager == null) return;
+    if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(CHANNEL) == null) {
+      NotificationChannel channel = new NotificationChannel(CHANNEL, "Notifications", NotificationManager.IMPORTANCE_HIGH);
+      channel.setDescription("Notifications this app posts.");
+      manager.createNotificationChannel(channel);
+    }
+    Intent open = new Intent(context, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    PendingIntent content = PendingIntent.getActivity(context, id, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    Notification.Builder builder = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(context, CHANNEL) : new Notification.Builder(context);
+    builder.setSmallIcon(context.getResources().getIdentifier("gea_notification_icon", "drawable", context.getPackageName()))
+      .setContentTitle(title)
+      .setContentText(body)
+      .setStyle(new Notification.BigTextStyle().bigText(body))
+      .setContentIntent(content)
+      .setAutoCancel(true)
+      .setWhen(System.currentTimeMillis())
+      .setShowWhen(true)
+      .setPriority(Notification.PRIORITY_HIGH)
+      .setDefaults(Notification.DEFAULT_ALL);
+    try {
+      manager.notify(TAG, id, builder.build());
+    } catch (SecurityException ignored) {
+      // Permission revoked between the check and now.
+    }
+  }
+
+  // Handler tokens compare by identity, hence the interned string.
+  private static Object token(int id) { return ("gea-local-" + id).intern(); }
+
+  private static PendingIntent alarmIntent(Context context, int id) {
+    Intent intent = new Intent(context, GeaLocalNotificationReceiver.class).putExtra("id", id);
+    return PendingIntent.getBroadcast(context, id, intent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+  }
+}

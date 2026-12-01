@@ -1,0 +1,219 @@
+package @PACKAGE@;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+// Persistent NotificationRelay configuration and counters (SharedPreferences),
+// shared by the listener, the link service and the gea-side driver. Every
+// accessor is synchronized: the driver reads from the gea frame thread while
+// the relay thread writes.
+final class GeaRelayStore {
+  private static final String PREFS = "gea_notification_relay";
+  private static GeaRelayStore instance;
+
+  private final SharedPreferences prefs;
+  private boolean enabled;
+  private final Set<String> muted = new LinkedHashSet<>();
+  private String address;
+  private String deviceName;
+  private int associationId;
+  private long forwarded;
+  private String lastForwarded;
+  private long nextUid;
+  private final Map<String, Long> uids = new HashMap<>();
+  private final Map<Long, String> keys = new HashMap<>();
+  private final List<String[]> apps = new ArrayList<>();
+
+  static synchronized GeaRelayStore get(Context context) {
+    if (instance == null) instance = new GeaRelayStore(context.getApplicationContext());
+    return instance;
+  }
+
+  private GeaRelayStore(Context context) {
+    prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    enabled = prefs.getBoolean("enabled", true);
+    for (String app : prefs.getString("muted", "").split(",")) if (app.length() > 0) muted.add(app);
+    address = prefs.getString("address", null);
+    deviceName = prefs.getString("deviceName", "");
+    associationId = prefs.getInt("associationId", -1);
+    forwarded = prefs.getLong("forwarded", 0);
+    lastForwarded = prefs.getString("lastForwarded", "");
+    nextUid = prefs.getLong("nextUid", 1);
+    try {
+      JSONObject map = new JSONObject(prefs.getString("uids", "{}"));
+      for (Iterator<String> it = map.keys(); it.hasNext();) {
+        String key = it.next();
+        long uid = map.getLong(key);
+        uids.put(key, uid);
+        keys.put(uid, key);
+      }
+      JSONArray list = new JSONArray(prefs.getString("apps", "[]"));
+      for (int i = 0; i < list.length(); i++) {
+        JSONArray app = list.getJSONArray(i);
+        apps.add(new String[] { app.getString(0), app.getString(1) });
+      }
+    } catch (JSONException ignored) {
+    }
+  }
+
+  synchronized boolean enabled() { return enabled; }
+
+  synchronized void setEnabled(boolean value) {
+    enabled = value;
+    prefs.edit().putBoolean("enabled", value).apply();
+  }
+
+  synchronized String mutedCsv() {
+    StringBuilder out = new StringBuilder();
+    for (String app : muted) {
+      if (out.length() > 0) out.append(',');
+      out.append(app);
+    }
+    return out.toString();
+  }
+
+  synchronized boolean isMuted(String app) { return muted.contains(app); }
+
+  // Returns the packages that were not muted before.
+  synchronized Set<String> setMuted(String csv) {
+    Set<String> next = new LinkedHashSet<>();
+    if (csv != null) for (String app : csv.split(",")) if (app.trim().length() > 0) next.add(app.trim());
+    Set<String> added = new LinkedHashSet<>(next);
+    added.removeAll(muted);
+    muted.clear();
+    muted.addAll(next);
+    prefs.edit().putString("muted", mutedCsv()).apply();
+    return added;
+  }
+
+  synchronized String address() { return address; }
+
+  synchronized String deviceName() { return deviceName; }
+
+  synchronized int associationId() { return associationId; }
+
+  synchronized void setDevice(String newAddress, String name, int association) {
+    address = newAddress;
+    deviceName = name != null ? name : "";
+    associationId = association;
+    prefs.edit()
+      .putString("address", newAddress)
+      .putString("deviceName", deviceName)
+      .putInt("associationId", association)
+      .apply();
+  }
+
+  synchronized void setDeviceName(String name) {
+    if (name == null || name.length() == 0 || name.equals(deviceName)) return;
+    deviceName = name;
+    prefs.edit().putString("deviceName", name).apply();
+  }
+
+  synchronized void forgetDevice() {
+    address = null;
+    deviceName = "";
+    associationId = -1;
+    uids.clear();
+    keys.clear();
+    prefs.edit().remove("address").remove("deviceName").remove("associationId").putString("uids", "{}").apply();
+  }
+
+  synchronized long forwardedCount() { return forwarded; }
+
+  synchronized String lastForwarded() { return lastForwarded; }
+
+  synchronized void countForwarded(String title) {
+    forwarded++;
+    lastForwarded = title != null ? title : "";
+    prefs.edit().putLong("forwarded", forwarded).putString("lastForwarded", lastForwarded).apply();
+  }
+
+  // The uid for a notification key, assigned on first sight and stable for
+  // the key's lifetime (until release()). Never 0: the device shows 0 as a
+  // test notification.
+  synchronized long uidFor(String key) {
+    Long uid = uids.get(key);
+    if (uid != null) return uid;
+    long next = nextUid;
+    nextUid = next >= 0xffffffffL ? 1 : next + 1;
+    uids.put(key, next);
+    keys.put(next, key);
+    saveUids();
+    return next;
+  }
+
+  synchronized Long existingUid(String key) { return uids.get(key); }
+
+  synchronized String keyFor(long uid) { return keys.get(uid); }
+
+  synchronized void release(String key) {
+    Long uid = uids.remove(key);
+    if (uid == null) return;
+    keys.remove(uid);
+    saveUids();
+  }
+
+  // Drops mappings for keys that are no longer active (after a listener
+  // rebind, removals may have been missed).
+  synchronized void retainKeys(Set<String> active) {
+    boolean changed = false;
+    for (Iterator<Map.Entry<String, Long>> it = uids.entrySet().iterator(); it.hasNext();) {
+      Map.Entry<String, Long> entry = it.next();
+      if (active.contains(entry.getKey()) || entry.getKey().startsWith("gea-relay-test")) continue;
+      keys.remove(entry.getValue());
+      it.remove();
+      changed = true;
+    }
+    if (changed) saveUids();
+  }
+
+  private void saveUids() {
+    JSONObject map = new JSONObject();
+    try {
+      for (Map.Entry<String, Long> entry : uids.entrySet()) map.put(entry.getKey(), entry.getValue());
+    } catch (JSONException ignored) {
+    }
+    prefs.edit().putString("uids", map.toString()).putLong("nextUid", nextUid).apply();
+  }
+
+  // Apps seen posting notifications, sorted by name for a stable list.
+  synchronized void sawApp(String id, String name) {
+    for (String[] app : apps) {
+      if (!app[0].equals(id)) continue;
+      if (name == null || name.equals(app[1])) return;
+      app[1] = name;
+      sortAndSaveApps();
+      return;
+    }
+    apps.add(new String[] { id, name != null ? name : id });
+    sortAndSaveApps();
+  }
+
+  private void sortAndSaveApps() {
+    Collections.sort(apps, (a, b) -> {
+      int byName = a[1].toLowerCase(Locale.ROOT).compareTo(b[1].toLowerCase(Locale.ROOT));
+      return byName != 0 ? byName : a[0].compareTo(b[0]);
+    });
+    JSONArray list = new JSONArray();
+    for (String[] app : apps) list.put(new JSONArray().put(app[0]).put(app[1]));
+    prefs.edit().putString("apps", list.toString()).apply();
+  }
+
+  synchronized int appCount() { return apps.size(); }
+
+  synchronized String appIdAt(int index) { return index >= 0 && index < apps.size() ? apps.get(index)[0] : ""; }
+
+  synchronized String appNameAt(int index) { return index >= 0 && index < apps.size() ? apps.get(index)[1] : ""; }
+}

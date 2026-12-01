@@ -56,6 +56,7 @@ bool sendBinaryBase64(const host::WebSocket &socket, const std::string &text) {
 }
 
 void gea_android_init_http(JNIEnv *env);
+void gea_android_init_notifications(JNIEnv *env);
 
 void gea_android_init_services(JNIEnv *env) {
   if (vm) return;
@@ -72,6 +73,7 @@ void gea_android_init_services(JNIEnv *env) {
   socketBuffered = env->GetStaticMethodID(socket, "buffered", "(J)J");
   env->DeleteLocalRef(socket);
   gea_android_init_http(env);
+  gea_android_init_notifications(env);
 }
 
 namespace gea::host::media {

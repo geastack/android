@@ -1,0 +1,24 @@
+package @PACKAGE@;
+
+import android.companion.AssociationInfo;
+import android.companion.CompanionDeviceService;
+
+// API 31+: the system binds this when the associated Relay comes into BLE
+// range (startObservingDevicePresence), which also lets the app start its
+// foreground service from the background. The link reconnects by itself;
+// this only makes sure it is running.
+public class GeaRelayPresenceService extends CompanionDeviceService {
+  @Override @SuppressWarnings("deprecation")
+  public void onDeviceAppeared(String address) {
+    GeaRelayService.sync(this);
+  }
+
+  @Override public void onDeviceAppeared(AssociationInfo info) {
+    GeaRelayService.sync(this);
+  }
+
+  @Override @SuppressWarnings("deprecation")
+  public void onDeviceDisappeared(String address) {}
+
+  @Override public void onDeviceDisappeared(AssociationInfo info) {}
+}

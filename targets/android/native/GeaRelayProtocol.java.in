@@ -1,0 +1,249 @@
+package @PACKAGE@;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+// Relay GATT protocol v1 (examples/apps/notification-center/relay/PROTOCOL.md): message encoding,
+// Inbox framing and Actions parsing. Pure Java with no Android dependencies so
+// the exact bytes can be checked on a desktop JVM (test/relay-protocol.test.mjs).
+final class GeaRelayProtocol {
+  static final String SERVICE_UUID = "52454c41-5900-4e6f-7469-667947656100";
+  static final String INBOX_UUID = "52454c41-5900-4e6f-7469-667947656101";
+  static final String ACTIONS_UUID = "52454c41-5900-4e6f-7469-667947656102";
+  static final String INFO_UUID = "52454c41-5900-4e6f-7469-667947656104";
+  static final String CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb";
+  static final String INFO_PREFIX = "relay/1";
+
+  static final int MTU = 247;
+  static final int MAX_MESSAGE = 2048;
+  static final int PROTOCOL_VERSION = 1;
+
+  static final int TYPE_ADDED = 0x01;
+  static final int TYPE_MODIFIED = 0x02;
+  static final int TYPE_REMOVED = 0x03;
+  static final int TYPE_CLEAR_ALL = 0x04;
+  static final int TYPE_TIME_SYNC = 0x05;
+  static final int TYPE_HELLO = 0x06;
+  static final int TYPE_PERFORM_ACTION = 0x10;
+
+  static final int TAG_UID = 0x01;
+  static final int TAG_APP_ID = 0x02;
+  static final int TAG_APP_NAME = 0x03;
+  static final int TAG_TITLE = 0x04;
+  static final int TAG_SUBTITLE = 0x05;
+  static final int TAG_MESSAGE = 0x06;
+  static final int TAG_TIME = 0x07;
+  static final int TAG_CATEGORY = 0x08;
+  static final int TAG_FLAGS = 0x09;
+  static final int TAG_POSITIVE_LABEL = 0x0a;
+  static final int TAG_NEGATIVE_LABEL = 0x0b;
+  static final int TAG_TZ_OFFSET = 0x0c;
+  static final int TAG_EPOCH_MS = 0x0d;
+  static final int TAG_PROTOCOL_VERSION = 0x0e;
+  static final int TAG_PHONE_NAME = 0x0f;
+
+  static final int FLAG_SILENT = 1;
+  static final int FLAG_IMPORTANT = 1 << 1;
+  static final int FLAG_PRE_EXISTING = 1 << 2;
+  static final int FLAG_POSITIVE_ACTION = 1 << 3;
+  static final int FLAG_NEGATIVE_ACTION = 1 << 4;
+
+  static final int FRAGMENT_FIRST = 1;
+  static final int FRAGMENT_LAST = 1 << 1;
+
+  static final int TITLE_LIMIT = 64;
+  static final int SUBTITLE_LIMIT = 64;
+  static final int MESSAGE_LIMIT = 512;
+  // Not limited by the protocol; capped so the largest message stays well
+  // under MAX_MESSAGE (a package name is at most 255 bytes, never truncated).
+  static final int LABEL_LIMIT = 128;
+  static final int PHONE_NAME_LIMIT = 64;
+
+  private GeaRelayProtocol() {}
+
+  static final class Notification {
+    int uid;
+    String appId = "";
+    String appName = "";
+    String title = "";
+    String subtitle = "";
+    String message = "";
+    long time;
+    int category;
+    int flags;
+    String positiveLabel = "";
+    String negativeLabel = "";
+  }
+
+  static byte[] added(Notification n) { return notification(TYPE_ADDED, n); }
+
+  static byte[] modified(Notification n) { return notification(TYPE_MODIFIED, n); }
+
+  static byte[] notification(int type, Notification n) {
+    Writer w = new Writer(type);
+    w.u32(TAG_UID, n.uid);
+    w.string(TAG_APP_ID, n.appId, 255);
+    w.string(TAG_APP_NAME, n.appName, LABEL_LIMIT);
+    w.string(TAG_TITLE, n.title, TITLE_LIMIT);
+    w.string(TAG_SUBTITLE, n.subtitle, SUBTITLE_LIMIT);
+    w.string(TAG_MESSAGE, n.message, MESSAGE_LIMIT);
+    w.u64(TAG_TIME, n.time);
+    w.u8(TAG_CATEGORY, n.category);
+    w.u8(TAG_FLAGS, n.flags);
+    if (n.positiveLabel != null && n.positiveLabel.length() > 0) w.string(TAG_POSITIVE_LABEL, n.positiveLabel, LABEL_LIMIT);
+    if (n.negativeLabel != null && n.negativeLabel.length() > 0) w.string(TAG_NEGATIVE_LABEL, n.negativeLabel, LABEL_LIMIT);
+    return w.bytes();
+  }
+
+  static byte[] removed(int uid) {
+    Writer w = new Writer(TYPE_REMOVED);
+    w.u32(TAG_UID, uid);
+    return w.bytes();
+  }
+
+  static byte[] clearAll() { return new Writer(TYPE_CLEAR_ALL).bytes(); }
+
+  static byte[] timeSync(long epochMs, int tzOffsetMinutes) {
+    Writer w = new Writer(TYPE_TIME_SYNC);
+    w.u64(TAG_EPOCH_MS, epochMs);
+    w.i16(TAG_TZ_OFFSET, tzOffsetMinutes);
+    return w.bytes();
+  }
+
+  static byte[] hello(String phoneName) {
+    Writer w = new Writer(TYPE_HELLO);
+    w.u8(TAG_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    w.string(TAG_PHONE_NAME, phoneName, PHONE_NAME_LIMIT);
+    return w.bytes();
+  }
+
+  // Splits a message into Inbox writes for the negotiated ATT MTU: each write
+  // is one flags byte plus at most (mtu - 3 - 1) message bytes.
+  static List<byte[]> fragment(byte[] message, int mtu) {
+    int slice = Math.max(1, mtu - 3 - 1);
+    List<byte[]> writes = new ArrayList<>();
+    int offset = 0;
+    do {
+      int length = Math.min(slice, message.length - offset);
+      byte[] write = new byte[length + 1];
+      int flags = 0;
+      if (offset == 0) flags |= FRAGMENT_FIRST;
+      if (offset + length >= message.length) flags |= FRAGMENT_LAST;
+      write[0] = (byte) flags;
+      System.arraycopy(message, offset, write, 1, length);
+      writes.add(write);
+      offset += length;
+    } while (offset < message.length);
+    return writes;
+  }
+
+  // UTF-8 bytes of text, cut to at most maxBytes on a code point boundary.
+  static byte[] utf8(String text, int maxBytes) {
+    if (text == null) return new byte[0];
+    byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+    if (bytes.length <= maxBytes) return bytes;
+    int end = maxBytes;
+    // Back up over continuation bytes (10xxxxxx) to the start of the code
+    // point that straddles the limit, and drop it.
+    while (end > 0 && (bytes[end] & 0xC0) == 0x80) end--;
+    byte[] cut = new byte[end];
+    System.arraycopy(bytes, 0, cut, 0, end);
+    return cut;
+  }
+
+  // Android Notification.category to ANCS CategoryID.
+  static int category(String category) {
+    if (category == null) return 0;
+    switch (category) {
+      case "call": return 1;
+      case "missed_call": return 2;
+      case "voicemail": return 3;
+      case "msg":
+      case "social": return 4;
+      case "event":
+      case "reminder":
+      case "alarm": return 5;
+      case "email": return 6;
+      case "recommendation": return 7;
+      case "workout": return 8;
+      case "transport":
+      case "navigation": return 10;
+      default: return 0;
+    }
+  }
+
+  // PerformAction from the Actions characteristic: {uid, positive ? 1 : 0},
+  // or null when the value is not a PerformAction.
+  static long[] parseAction(byte[] value) {
+    if (value == null || value.length < 6 || (value[0] & 0xff) != TYPE_PERFORM_ACTION) return null;
+    long uid = (value[1] & 0xffL) | (value[2] & 0xffL) << 8 | (value[3] & 0xffL) << 16 | (value[4] & 0xffL) << 24;
+    return new long[] { uid, value[5] == 0 ? 1 : 0 };
+  }
+
+  static String typeName(int type) {
+    switch (type) {
+      case TYPE_ADDED: return "Added";
+      case TYPE_MODIFIED: return "Modified";
+      case TYPE_REMOVED: return "Removed";
+      case TYPE_CLEAR_ALL: return "ClearAll";
+      case TYPE_TIME_SYNC: return "TimeSync";
+      case TYPE_HELLO: return "Hello";
+      default: return "0x" + Integer.toHexString(type);
+    }
+  }
+
+  static String hex(byte[] bytes, int from, int to) {
+    StringBuilder out = new StringBuilder((to - from) * 3);
+    for (int i = from; i < to; i++) {
+      if (i > from) out.append(' ');
+      int b = bytes[i] & 0xff;
+      out.append(Character.forDigit(b >> 4, 16)).append(Character.forDigit(b & 15, 16));
+    }
+    return out.toString();
+  }
+
+  static String hex(byte[] bytes) { return hex(bytes, 0, bytes.length); }
+
+  private static final class Writer {
+    private final ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+
+    Writer(int type) { out.write(type); }
+
+    private void header(int tag, int length) {
+      out.write(tag);
+      out.write(length & 0xff);
+      out.write((length >> 8) & 0xff);
+    }
+
+    void u8(int tag, int value) {
+      header(tag, 1);
+      out.write(value & 0xff);
+    }
+
+    void i16(int tag, int value) {
+      header(tag, 2);
+      out.write(value & 0xff);
+      out.write((value >> 8) & 0xff);
+    }
+
+    void u32(int tag, long value) {
+      header(tag, 4);
+      for (int i = 0; i < 4; i++) out.write((int) (value >> (8 * i)) & 0xff);
+    }
+
+    void u64(int tag, long value) {
+      header(tag, 8);
+      for (int i = 0; i < 8; i++) out.write((int) (value >> (8 * i)) & 0xff);
+    }
+
+    void string(int tag, String value, int limit) {
+      byte[] bytes = utf8(value, limit);
+      header(tag, bytes.length);
+      out.write(bytes, 0, bytes.length);
+    }
+
+    byte[] bytes() { return out.toByteArray(); }
+  }
+}

@@ -1,0 +1,339 @@
+package @PACKAGE@;
+
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.provider.Settings;
+import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
+import android.util.Log;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+
+// Turns what the notification listener sees into Relay protocol messages and
+// hands them to a Transport (the BLE link). Everything runs on one "GeaRelay"
+// thread: listener callbacks, GATT callbacks and driver requests are posted
+// here, so no state below needs locking.
+//
+// Every message is logged as hex under the "GeaRelay" tag before it is handed
+// to the transport, whether or not a device is connected, so the encoding can
+// be checked on an emulator (no BLE) or against a capture.
+final class GeaRelayForwarder {
+  static final String TAG = "GeaRelay";
+  static final String TEST_KEY = "gea-relay-test";
+
+  interface Transport {
+    // A session is up: Hello has been or is about to be written.
+    boolean ready();
+    // Queue one protocol message; the transport fragments it.
+    void send(byte[] message);
+  }
+
+  private static GeaRelayForwarder instance;
+
+  final Handler handler;
+  private final Context context;
+  private final GeaRelayStore store;
+  private Transport transport;
+  // Keys the device knows about in the current session, with their package
+  // (for un-forwarding when an app gets muted) and the last bytes sent (an
+  // update that changes nothing the device shows is not re-sent).
+  private final Map<String, String> sentApps = new HashMap<>();
+  private final Map<String, byte[]> sentBytes = new HashMap<>();
+  private final Map<String, String> labels = new HashMap<>();
+
+  static synchronized GeaRelayForwarder get(Context context) {
+    if (instance == null) instance = new GeaRelayForwarder(context.getApplicationContext());
+    return instance;
+  }
+
+  private GeaRelayForwarder(Context context) {
+    this.context = context;
+    store = GeaRelayStore.get(context);
+    HandlerThread thread = new HandlerThread("GeaRelay");
+    thread.start();
+    handler = new Handler(thread.getLooper());
+  }
+
+  void setTransport(Transport transport) { this.transport = transport; }
+
+  void post(Runnable task) { handler.post(task); }
+
+  private boolean ready() { return transport != null && transport.ready(); }
+
+  // --- listener events ---------------------------------------------------
+
+  void onPosted(StatusBarNotification sbn, NotificationListenerService.Ranking ranking) {
+    if (skip(sbn)) return;
+    String app = sbn.getPackageName();
+    store.sawApp(app, appLabel(app, sbn.getNotification()));
+    if (!store.enabled() || store.isMuted(app)) return;
+    String key = sbn.getKey();
+    boolean known = sentApps.containsKey(key);
+    GeaRelayProtocol.Notification model = model(sbn, ranking, store.uidFor(key), false);
+    byte[] message = known ? GeaRelayProtocol.modified(model) : GeaRelayProtocol.added(model);
+    if (known && Arrays.equals(Arrays.copyOfRange(message, 1, message.length), sentBytes.get(key))) return;
+    if (!emit(message)) return;
+    sentApps.put(key, app);
+    sentBytes.put(key, Arrays.copyOfRange(message, 1, message.length));
+    if (!known) store.countForwarded(model.title);
+  }
+
+  void onRemoved(String key) {
+    if (sentApps.remove(key) != null) {
+      sentBytes.remove(key);
+      Long uid = store.existingUid(key);
+      if (uid != null) emit(GeaRelayProtocol.removed(uid.intValue()));
+    }
+    store.release(key);
+  }
+
+  void listenerConnected(NotificationListenerService listener) {
+    Set<String> active = new HashSet<>();
+    StatusBarNotification[] notifications = activeNotifications(listener);
+    for (StatusBarNotification sbn : notifications) {
+      active.add(sbn.getKey());
+      if (!skip(sbn)) store.sawApp(sbn.getPackageName(), appLabel(sbn.getPackageName(), sbn.getNotification()));
+    }
+    store.retainKeys(active);
+    // A rebind may have missed posts and removals: resync a live session.
+    if (ready()) startSession();
+  }
+
+  // --- session -------------------------------------------------------------
+
+  // The link is up: Hello, TimeSync, ClearAll, then every active
+  // notification flagged pre-existing (PROTOCOL.md, connection lifecycle).
+  void startSession() {
+    sentApps.clear();
+    sentBytes.clear();
+    long now = System.currentTimeMillis();
+    emit(GeaRelayProtocol.hello(phoneName()));
+    emit(GeaRelayProtocol.timeSync(now, TimeZone.getDefault().getOffset(now) / 60000));
+    emit(GeaRelayProtocol.clearAll());
+    if (!store.enabled()) return;
+    NotificationListenerService listener = GeaRelayListener.instance;
+    if (listener == null) return;
+    for (StatusBarNotification sbn : activeNotifications(listener)) {
+      if (skip(sbn) || store.isMuted(sbn.getPackageName())) continue;
+      NotificationListenerService.Ranking ranking = new NotificationListenerService.Ranking();
+      try {
+        listener.getCurrentRanking().getRanking(sbn.getKey(), ranking);
+      } catch (RuntimeException error) {
+        ranking = null;
+      }
+      byte[] message = GeaRelayProtocol.added(model(sbn, ranking, store.uidFor(sbn.getKey()), true));
+      if (!emit(message)) return;
+      sentApps.put(sbn.getKey(), sbn.getPackageName());
+      sentBytes.put(sbn.getKey(), Arrays.copyOfRange(message, 1, message.length));
+    }
+  }
+
+  void endSession() {
+    sentApps.clear();
+    sentBytes.clear();
+  }
+
+  // Forwarding was switched off: the device drops what it has.
+  void disabled() {
+    if (ready()) emit(GeaRelayProtocol.clearAll());
+    sentApps.clear();
+    sentBytes.clear();
+  }
+
+  void muted(Set<String> apps) {
+    for (Iterator<Map.Entry<String, String>> it = sentApps.entrySet().iterator(); it.hasNext();) {
+      Map.Entry<String, String> entry = it.next();
+      if (!apps.contains(entry.getValue())) continue;
+      Long uid = store.existingUid(entry.getKey());
+      if (uid != null) emit(GeaRelayProtocol.removed(uid.intValue()));
+      sentBytes.remove(entry.getKey());
+      it.remove();
+    }
+  }
+
+  // --- device actions ------------------------------------------------------
+
+  void performAction(long uid, boolean positive) {
+    String key = store.keyFor(uid);
+    Log.i(TAG, "rx PerformAction uid=" + uid + (positive ? " positive" : " negative") + (key == null ? " (unknown uid)" : ""));
+    if (key == null || key.equals(TEST_KEY)) {
+      // Nothing on the phone to act on; a dismiss still clears the device.
+      if (!positive) emit(GeaRelayProtocol.removed((int) uid));
+      if (key != null) {
+        sentApps.remove(key);
+        sentBytes.remove(key);
+        store.release(key);
+      }
+      return;
+    }
+    NotificationListenerService listener = GeaRelayListener.instance;
+    if (listener == null) return;
+    try {
+      if (!positive) {
+        listener.cancelNotification(key);
+        return;
+      }
+      StatusBarNotification[] found = listener.getActiveNotifications(new String[] { key });
+      if (found == null || found.length == 0) return;
+      Notification.Action[] actions = found[0].getNotification().actions;
+      if (actions == null || actions.length == 0 || actions[0].actionIntent == null) return;
+      actions[0].actionIntent.send();
+    } catch (PendingIntent.CanceledException | RuntimeException error) {
+      Log.w(TAG, "action for " + key + " failed: " + error);
+    }
+  }
+
+  void sendTest() {
+    if (sentApps.remove(TEST_KEY) != null) sentBytes.remove(TEST_KEY);
+    store.release(TEST_KEY);
+    GeaRelayProtocol.Notification model = new GeaRelayProtocol.Notification();
+    model.uid = (int) store.uidFor(TEST_KEY);
+    model.appId = context.getPackageName();
+    model.appName = appLabel(context.getPackageName(), null);
+    model.title = "Relay test";
+    model.message = "Notifications from " + phoneName() + " are reaching this Relay.";
+    long now = System.currentTimeMillis();
+    model.time = now + TimeZone.getDefault().getOffset(now);
+    model.category = 0;
+    model.flags = GeaRelayProtocol.FLAG_IMPORTANT | GeaRelayProtocol.FLAG_NEGATIVE_ACTION;
+    model.negativeLabel = "Clear";
+    if (emit(GeaRelayProtocol.added(model))) {
+      sentApps.put(TEST_KEY, context.getPackageName());
+      store.countForwarded(model.title);
+    }
+  }
+
+  // --- encoding --------------------------------------------------------------
+
+  // Logs the message and hands it to the transport; false when no session is
+  // up (the bytes are still logged).
+  private boolean emit(byte[] message) {
+    boolean sent = ready();
+    int writes = GeaRelayProtocol.fragment(message, GeaRelayProtocol.MTU).size();
+    Log.d(TAG, "tx " + GeaRelayProtocol.typeName(message[0] & 0xff) + " " + message.length + " bytes, "
+      + writes + (writes == 1 ? " write" : " writes") + " at MTU " + GeaRelayProtocol.MTU + (sent ? "" : " (link down, not sent)"));
+    for (int offset = 0; offset < message.length; offset += 48) {
+      Log.d(TAG, "  " + GeaRelayProtocol.hex(message, offset, Math.min(message.length, offset + 48)));
+    }
+    if (!sent) return false;
+    transport.send(message);
+    return true;
+  }
+
+  private boolean skip(StatusBarNotification sbn) {
+    if (sbn.getPackageName().equals(context.getPackageName())) return true;
+    Notification n = sbn.getNotification();
+    boolean call = Notification.CATEGORY_CALL.equals(n.category);
+    if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return true;
+    // A ringing call is posted ongoing (often by a foreground service); it is
+    // still the one ongoing notification worth showing.
+    if (!call && (n.flags & (Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE)) != 0) return true;
+    Bundle extras = n.extras;
+    return text(extras, Notification.EXTRA_TITLE).length() == 0 && text(extras, Notification.EXTRA_TEXT).length() == 0
+      && text(extras, Notification.EXTRA_BIG_TEXT).length() == 0;
+  }
+
+  private GeaRelayProtocol.Notification model(StatusBarNotification sbn, NotificationListenerService.Ranking ranking, long uid, boolean preexisting) {
+    Notification n = sbn.getNotification();
+    Bundle extras = n.extras;
+    GeaRelayProtocol.Notification model = new GeaRelayProtocol.Notification();
+    model.uid = (int) uid;
+    model.appId = sbn.getPackageName();
+    model.appName = appLabel(sbn.getPackageName(), n);
+    model.title = text(extras, Notification.EXTRA_TITLE);
+    if (model.title.length() == 0) model.title = text(extras, Notification.EXTRA_TITLE_BIG);
+    model.subtitle = text(extras, Notification.EXTRA_SUB_TEXT);
+    if (model.subtitle.length() == 0) model.subtitle = text(extras, "android.conversationTitle");
+    model.message = text(extras, Notification.EXTRA_BIG_TEXT);
+    if (model.message.length() == 0) model.message = text(extras, Notification.EXTRA_TEXT);
+    long when = n.when > 0 ? n.when : sbn.getPostTime();
+    model.time = when + TimeZone.getDefault().getOffset(when);
+    model.category = GeaRelayProtocol.category(n.category);
+    int flags = preexisting ? GeaRelayProtocol.FLAG_PRE_EXISTING : 0;
+    int importance = importance(n, ranking);
+    if (importance <= NotificationManager.IMPORTANCE_LOW) flags |= GeaRelayProtocol.FLAG_SILENT;
+    if (importance >= NotificationManager.IMPORTANCE_HIGH) flags |= GeaRelayProtocol.FLAG_IMPORTANT;
+    if (n.actions != null && n.actions.length > 0 && n.actions[0].title != null) {
+      flags |= GeaRelayProtocol.FLAG_POSITIVE_ACTION;
+      model.positiveLabel = n.actions[0].title.toString();
+    }
+    if (sbn.isClearable()) {
+      flags |= GeaRelayProtocol.FLAG_NEGATIVE_ACTION;
+      model.negativeLabel = "Clear";
+    }
+    model.flags = flags;
+    return model;
+  }
+
+  @SuppressWarnings("deprecation")
+  private static int importance(Notification n, NotificationListenerService.Ranking ranking) {
+    if (Build.VERSION.SDK_INT >= 26 && ranking != null && ranking.getKey() != null) return ranking.getImportance();
+    if (n.priority >= Notification.PRIORITY_HIGH) return NotificationManager.IMPORTANCE_HIGH;
+    if (n.priority <= Notification.PRIORITY_LOW) return NotificationManager.IMPORTANCE_LOW;
+    return NotificationManager.IMPORTANCE_DEFAULT;
+  }
+
+  private static String text(Bundle extras, String key) {
+    if (extras == null) return "";
+    CharSequence value = extras.getCharSequence(key);
+    return value != null ? value.toString().trim() : "";
+  }
+
+  @SuppressWarnings("deprecation")
+  private String appLabel(String app, Notification n) {
+    String cached = labels.get(app);
+    if (cached != null) return cached;
+    PackageManager pm = context.getPackageManager();
+    String label = null;
+    try {
+      label = pm.getApplicationLabel(pm.getApplicationInfo(app, 0)).toString();
+    } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+    }
+    if (label == null && n != null && n.extras != null) {
+      // Notification.Builder records the poster's ApplicationInfo here.
+      Object info = n.extras.get("android.appInfo");
+      if (info instanceof ApplicationInfo) {
+        try {
+          label = ((ApplicationInfo) info).loadLabel(pm).toString();
+        } catch (RuntimeException ignored) {
+        }
+      }
+    }
+    if (label == null || label.length() == 0) label = app;
+    labels.put(app, label);
+    return label;
+  }
+
+  private String phoneName() {
+    String name = null;
+    if (Build.VERSION.SDK_INT >= 25) {
+      try {
+        name = Settings.Global.getString(context.getContentResolver(), Settings.Global.DEVICE_NAME);
+      } catch (RuntimeException ignored) {
+      }
+    }
+    return name != null && name.length() > 0 ? name : Build.MODEL;
+  }
+
+  private static StatusBarNotification[] activeNotifications(NotificationListenerService listener) {
+    try {
+      StatusBarNotification[] all = listener.getActiveNotifications();
+      return all != null ? all : new StatusBarNotification[0];
+    } catch (RuntimeException error) {
+      return new StatusBarNotification[0];
+    }
+  }
+}
