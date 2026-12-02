@@ -1,0 +1,513 @@
+package @PACKAGE@;
+
+import android.Manifest;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothStatusCodes;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.util.Log;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.UUID;
+
+// BLE GATT client to the paired Relay device (PROTOCOL.md, connection
+// lifecycle): connect, MTU 247, bond, read Info, subscribe to Actions, then
+// carry protocol messages as fragmented write-with-response Inbox writes.
+// Reconnects on its own (autoConnect) while running. All state lives on the
+// forwarder's thread; GATT callbacks are posted there.
+final class GeaRelayLink implements GeaRelayForwarder.Transport {
+  static final int OFF = 0;
+  static final int CONNECTING = 1;
+  static final int CONNECTED = 2;
+
+  private static final String TAG = GeaRelayForwarder.TAG;
+  private static final UUID SERVICE = UUID.fromString(GeaRelayProtocol.SERVICE_UUID);
+  private static final UUID INBOX = UUID.fromString(GeaRelayProtocol.INBOX_UUID);
+  private static final UUID ACTIONS = UUID.fromString(GeaRelayProtocol.ACTIONS_UUID);
+  private static final UUID INFO = UUID.fromString(GeaRelayProtocol.INFO_UUID);
+  private static final UUID CCCD = UUID.fromString(GeaRelayProtocol.CCCD_UUID);
+  private static final int MAX_QUEUED_WRITES = 512;
+
+  private static GeaRelayLink instance;
+
+  private final Context context;
+  private final GeaRelayForwarder forwarder;
+  private final GeaRelayStore store;
+  private volatile int state = OFF;
+  private boolean running;
+  private boolean stopWhenDrained;
+  private BluetoothGatt gatt;
+  private BluetoothGattCharacteristic inbox;
+  private BluetoothGattCharacteristic actions;
+  private boolean ready;
+  private boolean awaitingBond;
+  private boolean subscribeRetried;
+  private int mtu = 23;
+  private int failures;
+  private final ArrayDeque<byte[]> writes = new ArrayDeque<>();
+  private boolean writing;
+  private boolean receiverRegistered;
+
+  private final Runnable reconnect = new Runnable() {
+    @Override public void run() { connect(true); }
+  };
+
+  static synchronized GeaRelayLink get(Context context) {
+    if (instance == null) instance = new GeaRelayLink(context.getApplicationContext());
+    return instance;
+  }
+
+  private GeaRelayLink(Context context) {
+    this.context = context;
+    forwarder = GeaRelayForwarder.get(context);
+    store = GeaRelayStore.get(context);
+    forwarder.setTransport(this);
+  }
+
+  int state() { return state; }
+
+  @Override public boolean ready() { return ready; }
+
+  @Override public void send(byte[] message) {
+    if (!ready) return;
+    for (byte[] write : GeaRelayProtocol.fragment(message, mtu)) writes.add(write);
+    while (writes.size() > MAX_QUEUED_WRITES) dropMessage();
+    pump();
+  }
+
+  // --- lifecycle (call on the forwarder thread) ------------------------------
+
+  void start() {
+    stopWhenDrained = false;
+    if (running) {
+      if (gatt == null) connect(false);
+      return;
+    }
+    running = true;
+    failures = 0;
+    registerReceiver();
+    connect(false);
+  }
+
+  void stop() {
+    running = false;
+    stopWhenDrained = false;
+    forwarder.handler.removeCallbacks(reconnect);
+    closeGatt();
+    unregisterReceiver();
+    setState(OFF);
+  }
+
+  // Stops once the queued writes (e.g. a final ClearAll) are on the device.
+  void stopWhenDrained() {
+    if (!ready || writes.isEmpty() && !writing) {
+      stop();
+      return;
+    }
+    stopWhenDrained = true;
+  }
+
+  private void connect(boolean autoConnect) {
+    if (!running || gatt != null) return;
+    String address = store.address();
+    BluetoothAdapter adapter = adapter();
+    if (address == null || adapter == null || !hasConnectPermission()) {
+      setState(OFF);
+      return;
+    }
+    setState(CONNECTING);
+    if (!adapter.isEnabled()) return;  // the adapter receiver reconnects when it turns on
+    try {
+      BluetoothDevice device = adapter.getRemoteDevice(address);
+      Log.i(TAG, "connecting to " + address + (autoConnect ? " (autoConnect)" : ""));
+      mtu = 23;
+      gatt = device.connectGatt(context, autoConnect, callback, BluetoothDevice.TRANSPORT_LE);
+      if (gatt == null) scheduleReconnect();
+    } catch (IllegalArgumentException | SecurityException error) {
+      Log.w(TAG, "connect failed: " + error);
+      scheduleReconnect();
+    }
+  }
+
+  private void scheduleReconnect() {
+    if (!running) return;
+    forwarder.handler.removeCallbacks(reconnect);
+    failures++;
+    long delay = Math.min(60000L, 1000L << Math.min(failures, 6));
+    forwarder.handler.postDelayed(reconnect, delay);
+  }
+
+  private void closeGatt() {
+    boolean wasReady = ready;
+    ready = false;
+    awaitingBond = false;
+    writes.clear();
+    writing = false;
+    inbox = null;
+    actions = null;
+    if (gatt != null) {
+      try {
+        gatt.disconnect();
+        gatt.close();
+      } catch (SecurityException ignored) {
+      }
+      gatt = null;
+    }
+    if (wasReady) forwarder.endSession();
+  }
+
+  private void setState(int next) {
+    if (state == next) return;
+    state = next;
+    GeaRelayService.linkChanged(context);
+  }
+
+  // --- session setup -----------------------------------------------------------
+
+  private void connected(BluetoothGatt g) {
+    Log.i(TAG, "connected; requesting MTU " + GeaRelayProtocol.MTU);
+    try {
+      if (!g.requestMtu(GeaRelayProtocol.MTU)) mtuReady(g, 23);
+    } catch (SecurityException error) {
+      fail(g, "requestMtu: " + error);
+    }
+  }
+
+  private void mtuReady(BluetoothGatt g, int negotiated) {
+    mtu = negotiated;
+    Log.i(TAG, "MTU " + mtu);
+    try {
+      BluetoothDevice device = g.getDevice();
+      int bond = device.getBondState();
+      if (bond == BluetoothDevice.BOND_BONDED) {
+        discover(g);
+      } else {
+        awaitingBond = true;
+        if (bond == BluetoothDevice.BOND_NONE && !device.createBond()) {
+          // Some stacks refuse createBond on an open LE link; the encrypted
+          // CCCD write below then triggers pairing instead.
+          awaitingBond = false;
+          discover(g);
+        }
+      }
+    } catch (SecurityException error) {
+      fail(g, "bond: " + error);
+    }
+  }
+
+  private void bondChanged(BluetoothDevice device, int bond, int previous) {
+    if (gatt == null || !gatt.getDevice().getAddress().equals(device.getAddress())) return;
+    Log.i(TAG, "bond state " + previous + " -> " + bond);
+    if (bond == BluetoothDevice.BOND_BONDED && awaitingBond) {
+      awaitingBond = false;
+      final BluetoothGatt g = gatt;
+      forwarder.handler.postDelayed(new Runnable() {
+        @Override public void run() { if (g == gatt) discover(g); }
+      }, 400);
+    } else if (bond == BluetoothDevice.BOND_NONE && previous == BluetoothDevice.BOND_BONDING) {
+      fail(gatt, "bonding failed or was refused");
+    }
+  }
+
+  private void discover(BluetoothGatt g) {
+    try {
+      if (!g.discoverServices()) fail(g, "discoverServices refused");
+    } catch (SecurityException error) {
+      fail(g, "discoverServices: " + error);
+    }
+  }
+
+  private void servicesDiscovered(BluetoothGatt g, int status) {
+    BluetoothGattService service = status == BluetoothGatt.GATT_SUCCESS ? g.getService(SERVICE) : null;
+    if (service == null) {
+      fail(g, "Relay service not found (status " + status + ")");
+      return;
+    }
+    inbox = service.getCharacteristic(INBOX);
+    actions = service.getCharacteristic(ACTIONS);
+    BluetoothGattCharacteristic info = service.getCharacteristic(INFO);
+    if (inbox == null || actions == null || info == null) {
+      fail(g, "Relay characteristics missing");
+      return;
+    }
+    try {
+      if (!g.readCharacteristic(info)) fail(g, "Info read refused");
+    } catch (SecurityException error) {
+      fail(g, "Info read: " + error);
+    }
+  }
+
+  private void infoRead(BluetoothGatt g, byte[] value, int status) {
+    String info = value != null ? new String(value, StandardCharsets.UTF_8) : "";
+    Log.i(TAG, "Info: " + info);
+    if (status != BluetoothGatt.GATT_SUCCESS || !info.contains(GeaRelayProtocol.INFO_PREFIX)) {
+      // Not a protocol this companion speaks: never write to it.
+      failures = Math.max(failures, 5);
+      fail(g, "unsupported Relay protocol \"" + info + "\"");
+      return;
+    }
+    subscribeRetried = false;
+    subscribe(g);
+  }
+
+  @SuppressWarnings("deprecation")
+  private void subscribe(BluetoothGatt g) {
+    try {
+      g.setCharacteristicNotification(actions, true);
+      BluetoothGattDescriptor cccd = actions.getDescriptor(CCCD);
+      if (cccd == null) {
+        fail(g, "Actions has no CCCD");
+        return;
+      }
+      byte[] enable = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
+      boolean started;
+      if (Build.VERSION.SDK_INT >= 33) {
+        started = g.writeDescriptor(cccd, enable) == BluetoothStatusCodes.SUCCESS;
+      } else {
+        cccd.setValue(enable);
+        started = g.writeDescriptor(cccd);
+      }
+      if (!started) fail(g, "CCCD write refused");
+    } catch (SecurityException error) {
+      fail(g, "subscribe: " + error);
+    }
+  }
+
+  private void subscribed(BluetoothGatt g, int status) {
+    if (status != BluetoothGatt.GATT_SUCCESS) {
+      // Insufficient authentication/encryption: the stack pairs now; try once
+      // more after a moment.
+      if (!subscribeRetried) {
+        subscribeRetried = true;
+        final BluetoothGatt current = g;
+        forwarder.handler.postDelayed(new Runnable() {
+          @Override public void run() { if (current == gatt) subscribe(current); }
+        }, 1500);
+        return;
+      }
+      fail(g, "Actions subscribe failed (status " + status + ")");
+      return;
+    }
+    failures = 0;
+    ready = true;
+    try {
+      String name = g.getDevice().getName();
+      store.setDeviceName(name);
+    } catch (SecurityException ignored) {
+    }
+    Log.i(TAG, "session ready");
+    setState(CONNECTED);
+    forwarder.startSession();
+  }
+
+  private void fail(BluetoothGatt g, String reason) {
+    if (g != gatt) return;
+    Log.w(TAG, reason);
+    closeGatt();
+    if (running) {
+      setState(CONNECTING);
+      scheduleReconnect();
+    }
+  }
+
+  private void disconnected(BluetoothGatt g, int status) {
+    if (g != gatt) return;
+    Log.i(TAG, "disconnected (status " + status + ")");
+    closeGatt();
+    if (!running) {
+      setState(OFF);
+      return;
+    }
+    setState(CONNECTING);
+    // Wait for the device to come back in range; autoConnect has no timeout.
+    forwarder.handler.removeCallbacks(reconnect);
+    forwarder.handler.postDelayed(reconnect, failures == 0 ? 500 : 2000);
+    failures++;
+  }
+
+  // --- writes ------------------------------------------------------------------
+
+  @SuppressWarnings("deprecation")
+  private void pump() {
+    if (!ready || writing || gatt == null || inbox == null) return;
+    byte[] write = writes.peek();
+    if (write == null) {
+      if (stopWhenDrained) stop();
+      return;
+    }
+    boolean started;
+    try {
+      if (Build.VERSION.SDK_INT >= 33) {
+        started = gatt.writeCharacteristic(inbox, write, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS;
+      } else {
+        inbox.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        inbox.setValue(write);
+        started = gatt.writeCharacteristic(inbox);
+      }
+    } catch (SecurityException error) {
+      started = false;
+    }
+    if (started) {
+      writing = true;
+    } else {
+      forwarder.handler.postDelayed(new Runnable() {
+        @Override public void run() { pump(); }
+      }, 50);
+    }
+  }
+
+  private void written(int status) {
+    writing = false;
+    if (status == BluetoothGatt.GATT_SUCCESS) writes.poll();
+    else {
+      Log.w(TAG, "Inbox write failed (status " + status + "); dropping the message");
+      dropMessage();
+    }
+    pump();
+  }
+
+  // Drops the message at the head of the queue (all its fragments).
+  private void dropMessage() {
+    writes.poll();
+    while (!writes.isEmpty() && (writes.peek()[0] & GeaRelayProtocol.FRAGMENT_FIRST) == 0) writes.poll();
+  }
+
+  // --- platform ----------------------------------------------------------------
+
+  private BluetoothAdapter adapter() {
+    BluetoothManager manager = (BluetoothManager) context.getSystemService(Context.BLUETOOTH_SERVICE);
+    return manager != null ? manager.getAdapter() : null;
+  }
+
+  boolean hasConnectPermission() {
+    return Build.VERSION.SDK_INT < 31
+      || context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+  }
+
+  private final BroadcastReceiver receiver = new BroadcastReceiver() {
+    @Override public void onReceive(Context c, final Intent intent) {
+      forwarder.post(new Runnable() {
+        @Override public void run() { onBroadcast(intent); }
+      });
+    }
+  };
+
+  @SuppressWarnings("deprecation")
+  private void onBroadcast(Intent intent) {
+    String action = intent.getAction();
+    if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
+      BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+      if (device != null) {
+        bondChanged(device, intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE),
+          intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.BOND_NONE));
+      }
+    } else if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+      int adapterState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.STATE_OFF);
+      if (adapterState == BluetoothAdapter.STATE_ON && running) {
+        failures = 0;
+        connect(false);
+      } else if (adapterState == BluetoothAdapter.STATE_TURNING_OFF || adapterState == BluetoothAdapter.STATE_OFF) {
+        closeGatt();
+        if (running) setState(CONNECTING);
+      }
+    }
+  }
+
+  private void registerReceiver() {
+    if (receiverRegistered) return;
+    IntentFilter filter = new IntentFilter();
+    filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+    filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+    if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+    else context.registerReceiver(receiver, filter);
+    receiverRegistered = true;
+  }
+
+  private void unregisterReceiver() {
+    if (!receiverRegistered) return;
+    try {
+      context.unregisterReceiver(receiver);
+    } catch (IllegalArgumentException ignored) {
+    }
+    receiverRegistered = false;
+  }
+
+  private final BluetoothGattCallback callback = new BluetoothGattCallback() {
+    @Override public void onConnectionStateChange(final BluetoothGatt g, final int status, final int newState) {
+      forwarder.post(new Runnable() {
+        @Override public void run() {
+          if (g != gatt) return;
+          if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) connected(g);
+          else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) disconnected(g, status);
+        }
+      });
+    }
+
+    @Override public void onMtuChanged(final BluetoothGatt g, final int value, final int status) {
+      forwarder.post(new Runnable() {
+        @Override public void run() { if (g == gatt) mtuReady(g, status == BluetoothGatt.GATT_SUCCESS ? value : 23); }
+      });
+    }
+
+    @Override public void onServicesDiscovered(final BluetoothGatt g, final int status) {
+      forwarder.post(new Runnable() {
+        @Override public void run() { if (g == gatt) servicesDiscovered(g, status); }
+      });
+    }
+
+    // API 33+ delivers the value here (and not to the deprecated overload,
+    // since this one does not call super).
+    @Override public void onCharacteristicRead(final BluetoothGatt g, BluetoothGattCharacteristic c, final byte[] value, final int status) {
+      if (!INFO.equals(c.getUuid())) return;
+      forwarder.post(new Runnable() {
+        @Override public void run() { if (g == gatt) infoRead(g, value, status); }
+      });
+    }
+
+    @Override @SuppressWarnings("deprecation")
+    public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+      if (Build.VERSION.SDK_INT >= 33) return;
+      onCharacteristicRead(g, c, c.getValue(), status);
+    }
+
+    @Override public void onCharacteristicWrite(final BluetoothGatt g, BluetoothGattCharacteristic c, final int status) {
+      forwarder.post(new Runnable() {
+        @Override public void run() { if (g == gatt) written(status); }
+      });
+    }
+
+    @Override public void onDescriptorWrite(final BluetoothGatt g, BluetoothGattDescriptor d, final int status) {
+      if (!CCCD.equals(d.getUuid())) return;
+      forwarder.post(new Runnable() {
+        @Override public void run() { if (g == gatt) subscribed(g, status); }
+      });
+    }
+
+    @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value) {
+      if (!ACTIONS.equals(c.getUuid())) return;
+      final long[] action = GeaRelayProtocol.parseAction(value);
+      if (action == null) return;
+      forwarder.post(new Runnable() {
+        @Override public void run() { forwarder.performAction(action[0], action[1] == 1); }
+      });
+    }
+
+    @Override @SuppressWarnings("deprecation")
+    public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+      if (Build.VERSION.SDK_INT >= 33) return;
+      onCharacteristicChanged(g, c, c.getValue());
+    }
+  };
+}

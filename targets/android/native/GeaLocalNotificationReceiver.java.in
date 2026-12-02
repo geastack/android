@@ -1,0 +1,13 @@
+package @PACKAGE@;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+
+// The AlarmManager half of a delayed LocalNotifications post.
+public class GeaLocalNotificationReceiver extends BroadcastReceiver {
+  @Override public void onReceive(Context context, Intent intent) {
+    int id = intent.getIntExtra("id", 0);
+    if (id != 0) GeaNativeLocalNotifications.fire(context.getApplicationContext(), id);
+  }
+}

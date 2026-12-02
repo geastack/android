@@ -1,0 +1,56 @@
+package @PACKAGE@;
+
+import android.content.ComponentName;
+import android.os.Build;
+import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
+
+// The system binds this once the user grants notification access, and keeps
+// it bound (and the process alive) with the app closed. Callbacks arrive on
+// the main thread and are posted to the relay thread.
+public class GeaRelayListener extends NotificationListenerService {
+  static volatile GeaRelayListener instance;
+
+  @Override public void onListenerConnected() {
+    instance = this;
+    final GeaRelayForwarder forwarder = GeaRelayForwarder.get(this);
+    forwarder.post(new Runnable() {
+      @Override public void run() { forwarder.listenerConnected(GeaRelayListener.this); }
+    });
+    GeaRelayService.sync(this);
+  }
+
+  @Override public void onListenerDisconnected() {
+    if (instance == this) instance = null;
+    if (Build.VERSION.SDK_INT >= 24) {
+      try {
+        requestRebind(new ComponentName(this, GeaRelayListener.class));
+      } catch (RuntimeException ignored) {
+      }
+    }
+  }
+
+  @Override public void onNotificationPosted(final StatusBarNotification sbn, RankingMap rankingMap) {
+    final Ranking ranking = new Ranking();
+    final boolean ranked = rankingMap != null && rankingMap.getRanking(sbn.getKey(), ranking);
+    final GeaRelayForwarder forwarder = GeaRelayForwarder.get(this);
+    forwarder.post(new Runnable() {
+      @Override public void run() { forwarder.onPosted(sbn, ranked ? ranking : null); }
+    });
+  }
+
+  @Override public void onNotificationPosted(StatusBarNotification sbn) {
+    onNotificationPosted(sbn, null);
+  }
+
+  @Override public void onNotificationRemoved(final StatusBarNotification sbn) {
+    final GeaRelayForwarder forwarder = GeaRelayForwarder.get(this);
+    forwarder.post(new Runnable() {
+      @Override public void run() { forwarder.onRemoved(sbn.getKey()); }
+    });
+  }
+
+  @Override public void onNotificationRemoved(StatusBarNotification sbn, RankingMap rankingMap) {
+    onNotificationRemoved(sbn);
+  }
+}

@@ -404,6 +404,11 @@ case "$ORIENTATION" in
   unspecified|behind|landscape|portrait|reverseLandscape|reversePortrait|sensorLandscape|sensorPortrait|userLandscape|userPortrait|sensor|fullSensor|nosensor|user|fullUser|locked) ;;
   *) echo "ERROR: unsupported Android screen orientation: $ORIENTATION" >&2; exit 1 ;;
 esac
+# gea.targets.android.notificationRelay declares the NotificationRelay
+# listener, foreground service and companion-device presence service (and
+# their Bluetooth permissions). Without it NotificationRelay.supported() is
+# false and the app never appears under Notification access.
+NOTIFICATION_RELAY="$(node -p 'require(process.argv[1]).gea?.targets?.android?.notificationRelay === true' "$APP_DIR/package.json")"
 DEVICE_PIXEL_RATIO="${GEA_ANDROID_DEVICE_PIXEL_RATIO:-$(node -p 'require(process.argv[1]).gea?.targets?.android?.devicePixelRatio ?? 1.5' "$APP_DIR/package.json")}"
 OUTPUT_ROOT="${GEA_ANDROID_OUTPUT_DIR:-$APP_DIR/dist/android}"
 DIST_DIR="$OUTPUT_ROOT/$APP_ID"
@@ -558,7 +563,9 @@ XML
   ANDROID_ICON_ATTRIBUTES+=('      android:roundIcon="@mipmap/gea_launcher_icon"')
 fi
 
-for template in MainActivity.java GeaNativeBridge.java GeaNativeView.java GeaNativeAudio.java GeaNativeCapture.java GeaNativeWebSocket.java GeaNativeHttp.java; do
+for template in MainActivity.java GeaNativeBridge.java GeaNativeView.java GeaNativeAudio.java GeaNativeCapture.java GeaNativeWebSocket.java GeaNativeHttp.java \
+  GeaNativeLocalNotifications.java GeaLocalNotificationReceiver.java \
+  GeaNativeRelay.java GeaRelayProtocol.java GeaRelayStore.java GeaRelayForwarder.java GeaRelayLink.java GeaRelayListener.java GeaRelayService.java GeaRelayPresenceService.java; do
   sed \
     -e "s/@PACKAGE@/$PACKAGE_NAME/g" \
     -e "s/@DEVICE_PIXEL_RATIO@/$DEVICE_PIXEL_RATIO/g" \
@@ -721,6 +728,7 @@ done
   printf '  %s\n' "$(cmake_q "$NATIVE_TEMPLATE_DIR/android_memory.cpp")"
   printf '  %s\n' "$(cmake_q "$NATIVE_TEMPLATE_DIR/android_audio.cpp")"
   printf '  %s\n' "$(cmake_q "$NATIVE_TEMPLATE_DIR/android_network.cpp")"
+  printf '  %s\n' "$(cmake_q "$NATIVE_TEMPLATE_DIR/android_notifications.cpp")"
   printf '  %s\n' "$(cmake_q "$NATIVE_TEMPLATE_DIR/android_platform_stubs.cpp")"
   printf '  %s\n' "$(cmake_q "$GEA_CORE_DIR/gea_app_entry.cpp")"
   for src in "${GEATSC_GENERATED_SOURCES[@]}"; do printf '  %s\n' "$(cmake_q "$src")"; done
@@ -781,6 +789,26 @@ APP_LABEL="$(xml_escape "$APP_NAME")"
   echo "  <uses-permission android:name=\"android.permission.RECORD_AUDIO\" />"
   echo "  <uses-feature android:name=\"android.hardware.microphone\" android:required=\"false\" />"
   echo "  <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />"
+  echo "  <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />"
+  if [ "$NOTIFICATION_RELAY" = "true" ]; then
+    echo "  <uses-permission android:name=\"android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\" />"
+    echo "  <uses-permission android:name=\"android.permission.BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\" />"
+    echo "  <uses-permission android:name=\"android.permission.BLUETOOTH_CONNECT\" />"
+    echo "  <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />"
+    echo "  <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE\" />"
+    echo "  <uses-permission android:name=\"android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND\" />"
+    echo "  <uses-permission android:name=\"android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND\" />"
+    echo "  <uses-permission android:name=\"android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE\" />"
+    echo "  <uses-feature android:name=\"android.hardware.bluetooth_le\" android:required=\"false\" />"
+    echo "  <uses-feature android:name=\"android.software.companion_device_setup\" android:required=\"false\" />"
+    # Lets the listener resolve the label of any launchable app it forwards.
+    echo "  <queries>"
+    echo "    <intent>"
+    echo "      <action android:name=\"android.intent.action.MAIN\" />"
+    echo "      <category android:name=\"android.intent.category.LAUNCHER\" />"
+    echo "    </intent>"
+    echo "  </queries>"
+  fi
   echo "  <application"
   echo "      android:theme=\"@style/GeaAndroidTheme\""
   echo "      android:label=\"$APP_LABEL\""
@@ -799,9 +827,47 @@ APP_LABEL="$(xml_escape "$APP_NAME")"
   echo "        <category android:name=\"android.intent.category.LAUNCHER\" />"
   echo "      </intent-filter>"
   echo "    </activity>"
+  echo "    <receiver android:name=\".GeaLocalNotificationReceiver\" android:exported=\"false\" />"
+  if [ "$NOTIFICATION_RELAY" = "true" ]; then
+    echo "    <service"
+    echo "        android:name=\".GeaRelayListener\""
+    echo "        android:label=\"$APP_LABEL\""
+    echo "        android:permission=\"android.permission.BIND_NOTIFICATION_LISTENER_SERVICE\""
+    echo "        android:exported=\"true\">"
+    echo "      <intent-filter>"
+    echo "        <action android:name=\"android.service.notification.NotificationListenerService\" />"
+    echo "      </intent-filter>"
+    echo "    </service>"
+    echo "    <service"
+    echo "        android:name=\".GeaRelayService\""
+    echo "        android:foregroundServiceType=\"connectedDevice\""
+    echo "        android:exported=\"false\" />"
+    echo "    <service"
+    echo "        android:name=\".GeaRelayPresenceService\""
+    echo "        android:permission=\"android.permission.BIND_COMPANION_DEVICE_SERVICE\""
+    echo "        android:exported=\"true\">"
+    echo "      <intent-filter>"
+    echo "        <action android:name=\"android.companion.CompanionDeviceService\" />"
+    echo "      </intent-filter>"
+    echo "    </service>"
+  fi
   echo "  </application>"
   echo "</manifest>"
 } > "$MANIFEST_DIR/AndroidManifest.xml"
+
+# Status bar icons (white-on-transparent vectors) for LocalNotifications and
+# the NotificationRelay foreground service.
+mkdir -p "$RES_DIR/drawable"
+cat > "$RES_DIR/drawable/gea_notification_icon.xml" <<'XML'
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+  <path android:fillColor="#FFFFFFFF" android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.9,2 2,2zM18,16v-5c0,-3.07 -1.64,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.63,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z" />
+</vector>
+XML
+cat > "$RES_DIR/drawable/gea_relay_icon.xml" <<'XML'
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+  <path android:fillColor="#FFFFFFFF" android:pathData="M7,2h10a2,2 0,0 1,2 2v16a2,2 0,0 1,-2 2H7a2,2 0,0 1,-2 -2V4a2,2 0,0 1,2 -2zM7,5v12h10V5H7zM9,7h6v2H9V7zM9,11h4v2H9v-2z" />
+</vector>
+XML
 
 cat > "$RES_DIR/values/styles.xml" <<'XML'
 <resources>

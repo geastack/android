@@ -8,11 +8,15 @@ import android.view.Window;
 import android.view.WindowManager;
 
 public class MainActivity extends Activity {
+  // The resumed activity, for host services that need one (permission
+  // prompts, the companion-device chooser).
+  static volatile MainActivity current;
   private GeaNativeView nativeView;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
+    current = this;
     requestWindowFeature(Window.FEATURE_NO_TITLE);
     getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -35,6 +39,7 @@ public class MainActivity extends Activity {
   @Override
   protected void onResume() {
     super.onResume();
+    current = this;
     hideSystemUi();
     GeaNativeCapture.resume(this);
     if (nativeView != null) {
@@ -56,6 +61,20 @@ public class MainActivity extends Activity {
     if (request == GeaNativeCapture.PERMISSION_REQUEST) {
       GeaNativeCapture.permissionResult(grants.length > 0 && grants[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
+    GeaNativeRelay.permissionResult(request, grants);
+    GeaNativeLocalNotifications.permissionResult(request, grants);
+  }
+
+  @Override
+  protected void onActivityResult(int request, int result, android.content.Intent data) {
+    super.onActivityResult(request, result, data);
+    GeaNativeRelay.activityResult(request, result, data);
+  }
+
+  @Override
+  protected void onDestroy() {
+    if (current == this) current = null;
+    super.onDestroy();
   }
 
   @Override

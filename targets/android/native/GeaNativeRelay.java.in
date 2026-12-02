@@ -1,0 +1,408 @@
+package @PACKAGE@;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.NotificationManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanResult;
+import android.companion.AssociationInfo;
+import android.companion.AssociationRequest;
+import android.companion.BluetoothLeDeviceFilter;
+import android.companion.CompanionDeviceManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentSender;
+import android.content.pm.PackageManager;
+import android.net.MacAddress;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ParcelUuid;
+import android.os.Parcelable;
+import android.provider.Settings;
+import android.util.Log;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+
+// NotificationRelay as the gea-side driver sees it (android_notifications.cpp
+// calls these statics over JNI). Strings cross as UTF-8 byte arrays. Pairing
+// runs the CompanionDeviceManager chooser from the current MainActivity.
+final class GeaNativeRelay {
+  static final int PERMISSION_REQUEST = 713;
+  static final int ASSOCIATE_REQUEST = 714;
+  static final int ENABLE_BLUETOOTH_REQUEST = 715;
+  private static final String TAG = GeaRelayForwarder.TAG;
+  private static final Handler main = new Handler(Looper.getMainLooper());
+  private static boolean pairAfterPermission;
+
+  private GeaNativeRelay() {}
+
+  private static Context context() { return GeaNativeBridge.applicationContext(); }
+
+  private static byte[] utf8(String text) { return (text != null ? text : "").getBytes(StandardCharsets.UTF_8); }
+
+  // --- driver surface ----------------------------------------------------------
+
+  static boolean supported() {
+    Context context = context();
+    return context != null && supported(context);
+  }
+
+  // Android 8+ with BLE, in an app built with gea.targets.android.notificationRelay
+  // (which is what declares the listener and the service).
+  static boolean supported(Context context) {
+    if (Build.VERSION.SDK_INT < 26) return false;
+    PackageManager pm = context.getPackageManager();
+    if (!pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) return false;
+    if (!pm.hasSystemFeature(PackageManager.FEATURE_COMPANION_DEVICE_SETUP)) return false;
+    try {
+      pm.getServiceInfo(new ComponentName(context, GeaRelayListener.class), 0);
+      return true;
+    } catch (PackageManager.NameNotFoundException missing) {
+      return false;
+    }
+  }
+
+  static boolean listenerEnabled() {
+    Context context = context();
+    if (context == null) return false;
+    ComponentName listener = new ComponentName(context, GeaRelayListener.class);
+    if (Build.VERSION.SDK_INT >= 27) {
+      NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+      if (manager != null) return manager.isNotificationListenerAccessGranted(listener);
+    }
+    String enabled = Settings.Secure.getString(context.getContentResolver(), "enabled_notification_listeners");
+    return enabled != null && enabled.contains(listener.flattenToString());
+  }
+
+  static void openListenerSettings() {
+    final Activity activity = MainActivity.current;
+    final Context context = activity != null ? activity : context();
+    if (context == null) return;
+    main.post(new Runnable() {
+      @Override public void run() {
+        Intent intent;
+        if (Build.VERSION.SDK_INT >= 30) {
+          // Straight to this app's switch.
+          intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+            .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+              new ComponentName(context, GeaRelayListener.class).flattenToString());
+        } else {
+          intent = new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS");
+        }
+        if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+          context.startActivity(intent);
+        } catch (RuntimeException error) {
+          Intent fallback = new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS");
+          if (activity == null) fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+          try {
+            context.startActivity(fallback);
+          } catch (RuntimeException ignored) {
+          }
+        }
+      }
+    });
+  }
+
+  static void pair() {
+    main.post(new Runnable() {
+      @Override public void run() { startPairing(); }
+    });
+  }
+
+  static boolean paired() {
+    Context context = context();
+    return context != null && GeaRelayStore.get(context).address() != null;
+  }
+
+  static byte[] deviceName() {
+    Context context = context();
+    return utf8(context != null ? GeaRelayStore.get(context).deviceName() : "");
+  }
+
+  static void forget() {
+    final Context context = context();
+    if (context == null) return;
+    final GeaRelayStore store = GeaRelayStore.get(context);
+    final String address = store.address();
+    final int association = store.associationId();
+    final GeaRelayLink link = GeaRelayLink.get(context);
+    final GeaRelayForwarder forwarder = GeaRelayForwarder.get(context);
+    forwarder.post(new Runnable() {
+      @Override public void run() {
+        link.stop();
+        forwarder.endSession();
+      }
+    });
+    if (address != null) {
+      CompanionDeviceManager cdm = companionManager(context);
+      if (cdm != null) {
+        try {
+          if (Build.VERSION.SDK_INT >= 31) cdm.stopObservingDevicePresence(address);
+        } catch (RuntimeException ignored) {
+        }
+        try {
+          if (Build.VERSION.SDK_INT >= 33 && association >= 0) cdm.disassociate(association);
+          else disassociateByAddress(cdm, address);
+        } catch (RuntimeException error) {
+          Log.w(TAG, "disassociate: " + error);
+        }
+      }
+      removeBond(context, address);
+    }
+    store.forgetDevice();
+    GeaRelayService.sync(context);
+  }
+
+  static int link() {
+    Context context = context();
+    if (context == null || GeaRelayStore.get(context).address() == null) return GeaRelayLink.OFF;
+    return GeaRelayLink.get(context).state();
+  }
+
+  static boolean enabled() {
+    Context context = context();
+    return context != null && GeaRelayStore.get(context).enabled();
+  }
+
+  static void setEnabled(boolean enabled) {
+    final Context context = context();
+    if (context == null) return;
+    GeaRelayStore store = GeaRelayStore.get(context);
+    if (store.enabled() == enabled) return;
+    store.setEnabled(enabled);
+    if (enabled) {
+      GeaRelayService.sync(context);
+      return;
+    }
+    final GeaRelayForwarder forwarder = GeaRelayForwarder.get(context);
+    final GeaRelayLink link = GeaRelayLink.get(context);
+    forwarder.post(new Runnable() {
+      @Override public void run() {
+        forwarder.disabled();
+        link.stopWhenDrained();
+      }
+    });
+    context.stopService(new Intent(context, GeaRelayService.class));
+  }
+
+  static byte[] mutedApps() {
+    Context context = context();
+    return utf8(context != null ? GeaRelayStore.get(context).mutedCsv() : "");
+  }
+
+  static void setMutedApps(byte[] csv) {
+    Context context = context();
+    if (context == null) return;
+    final Set<String> newlyMuted = GeaRelayStore.get(context).setMuted(new String(csv, StandardCharsets.UTF_8));
+    if (newlyMuted.isEmpty()) return;
+    final GeaRelayForwarder forwarder = GeaRelayForwarder.get(context);
+    forwarder.post(new Runnable() {
+      @Override public void run() { forwarder.muted(newlyMuted); }
+    });
+  }
+
+  static double forwardedCount() {
+    Context context = context();
+    return context != null ? GeaRelayStore.get(context).forwardedCount() : 0;
+  }
+
+  static byte[] lastForwarded() {
+    Context context = context();
+    return utf8(context != null ? GeaRelayStore.get(context).lastForwarded() : "");
+  }
+
+  static int appCount() {
+    Context context = context();
+    return context != null ? GeaRelayStore.get(context).appCount() : 0;
+  }
+
+  static byte[] appIdAt(int index) {
+    Context context = context();
+    return utf8(context != null ? GeaRelayStore.get(context).appIdAt(index) : "");
+  }
+
+  static byte[] appNameAt(int index) {
+    Context context = context();
+    return utf8(context != null ? GeaRelayStore.get(context).appNameAt(index) : "");
+  }
+
+  static void sendTest() {
+    Context context = context();
+    if (context == null) return;
+    final GeaRelayForwarder forwarder = GeaRelayForwarder.get(context);
+    GeaRelayLink.get(context);  // installs the transport
+    forwarder.post(new Runnable() {
+      @Override public void run() { forwarder.sendTest(); }
+    });
+  }
+
+  // --- pairing -------------------------------------------------------------------
+
+  private static void startPairing() {
+    Activity activity = MainActivity.current;
+    Context context = context();
+    if (activity == null || context == null || !supported(context)) return;
+    if (Build.VERSION.SDK_INT >= 31
+      && activity.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+      pairAfterPermission = true;
+      activity.requestPermissions(new String[] { Manifest.permission.BLUETOOTH_CONNECT }, PERMISSION_REQUEST);
+      return;
+    }
+    BluetoothManager bluetooth = (BluetoothManager) context.getSystemService(Context.BLUETOOTH_SERVICE);
+    BluetoothAdapter adapter = bluetooth != null ? bluetooth.getAdapter() : null;
+    if (adapter == null) return;
+    if (!adapter.isEnabled()) {
+      try {
+        activity.startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), ENABLE_BLUETOOTH_REQUEST);
+      } catch (RuntimeException error) {
+        Log.w(TAG, "cannot ask to enable Bluetooth: " + error);
+      }
+      return;
+    }
+    CompanionDeviceManager cdm = companionManager(context);
+    if (cdm == null) return;
+    ScanFilter scan = new ScanFilter.Builder()
+      .setServiceUuid(new ParcelUuid(UUID.fromString(GeaRelayProtocol.SERVICE_UUID)))
+      .build();
+    BluetoothLeDeviceFilter filter = new BluetoothLeDeviceFilter.Builder().setScanFilter(scan).build();
+    AssociationRequest request = new AssociationRequest.Builder()
+      .addDeviceFilter(filter)
+      .setSingleDevice(false)
+      .build();
+    cdm.associate(request, new CompanionDeviceManager.Callback() {
+      @Override @SuppressWarnings("deprecation")
+      public void onDeviceFound(IntentSender chooser) { launchChooser(chooser); }
+
+      @Override public void onAssociationPending(IntentSender chooser) { launchChooser(chooser); }
+
+      @Override public void onAssociationCreated(AssociationInfo info) {
+        MacAddress mac = info.getDeviceMacAddress();
+        if (mac == null) return;
+        CharSequence name = info.getDisplayName();
+        associated(mac.toString().toUpperCase(Locale.ROOT), name != null ? name.toString() : "", info.getId());
+      }
+
+      @Override public void onFailure(CharSequence error) {
+        Log.w(TAG, "association failed: " + error);
+      }
+    }, main);
+  }
+
+  private static void launchChooser(IntentSender chooser) {
+    Activity activity = MainActivity.current;
+    if (activity == null) return;
+    try {
+      activity.startIntentSenderForResult(chooser, ASSOCIATE_REQUEST, null, 0, 0, 0);
+    } catch (IntentSender.SendIntentException error) {
+      Log.w(TAG, "chooser: " + error);
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  static void activityResult(int request, int result, Intent data) {
+    if (request == ENABLE_BLUETOOTH_REQUEST) {
+      if (result == Activity.RESULT_OK) pair();
+      return;
+    }
+    if (request != ASSOCIATE_REQUEST || result != Activity.RESULT_OK || data == null) return;
+    if (Build.VERSION.SDK_INT >= 33) {
+      AssociationInfo info = data.getParcelableExtra(CompanionDeviceManager.EXTRA_ASSOCIATION);
+      if (info != null && info.getDeviceMacAddress() != null) {
+        CharSequence name = info.getDisplayName();
+        associated(info.getDeviceMacAddress().toString().toUpperCase(Locale.ROOT), name != null ? name.toString() : "", info.getId());
+        return;
+      }
+    }
+    Parcelable found = data.getParcelableExtra(CompanionDeviceManager.EXTRA_DEVICE);
+    BluetoothDevice device = null;
+    String name = "";
+    if (found instanceof ScanResult) {
+      ScanResult scan = (ScanResult) found;
+      device = scan.getDevice();
+      if (scan.getScanRecord() != null && scan.getScanRecord().getDeviceName() != null) name = scan.getScanRecord().getDeviceName();
+    } else if (found instanceof BluetoothDevice) {
+      device = (BluetoothDevice) found;
+    }
+    if (device == null) return;
+    if (name.length() == 0) {
+      try {
+        String deviceName = device.getName();
+        if (deviceName != null) name = deviceName;
+      } catch (SecurityException ignored) {
+      }
+    }
+    associated(device.getAddress(), name, -1);
+  }
+
+  static void permissionResult(int request, int[] grants) {
+    if (request != PERMISSION_REQUEST) return;
+    boolean granted = grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED;
+    if (granted && pairAfterPermission) pair();
+    pairAfterPermission = false;
+  }
+
+  private static void associated(String address, String name, int association) {
+    Context context = context();
+    if (context == null) return;
+    GeaRelayStore store = GeaRelayStore.get(context);
+    if (address.equals(store.address()) && (association < 0 || association == store.associationId())) return;
+    Log.i(TAG, "associated with " + name + " " + address);
+    store.setDevice(address, name.length() > 0 ? name : "Relay", association);
+    if (Build.VERSION.SDK_INT >= 31) {
+      CompanionDeviceManager cdm = companionManager(context);
+      try {
+        if (cdm != null) cdm.startObservingDevicePresence(address);
+      } catch (RuntimeException error) {
+        Log.w(TAG, "presence observation: " + error);
+      }
+    }
+    final GeaRelayLink link = GeaRelayLink.get(context);
+    GeaRelayForwarder.get(context).post(new Runnable() {
+      @Override public void run() { link.stop(); }
+    });
+    GeaRelayService.sync(context);
+  }
+
+  // --- helpers -------------------------------------------------------------------
+
+  private static CompanionDeviceManager companionManager(Context context) {
+    if (Build.VERSION.SDK_INT < 26) return null;
+    return (CompanionDeviceManager) context.getSystemService(Context.COMPANION_DEVICE_SERVICE);
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void disassociateByAddress(CompanionDeviceManager cdm, String address) {
+    if (Build.VERSION.SDK_INT >= 33) {
+      for (AssociationInfo info : cdm.getMyAssociations()) {
+        MacAddress mac = info.getDeviceMacAddress();
+        if (mac != null && mac.toString().equalsIgnoreCase(address)) cdm.disassociate(info.getId());
+      }
+      return;
+    }
+    List<String> associations = cdm.getAssociations();
+    for (String associated : associations) if (associated.equalsIgnoreCase(address)) cdm.disassociate(associated);
+  }
+
+  // BluetoothDevice.removeBond() is hidden; forgetting the device should
+  // still drop the bond so pairing again starts clean.
+  private static void removeBond(Context context, String address) {
+    try {
+      BluetoothManager bluetooth = (BluetoothManager) context.getSystemService(Context.BLUETOOTH_SERVICE);
+      if (bluetooth == null || bluetooth.getAdapter() == null) return;
+      BluetoothDevice device = bluetooth.getAdapter().getRemoteDevice(address);
+      if (device.getBondState() == BluetoothDevice.BOND_NONE) return;
+      device.getClass().getMethod("removeBond").invoke(device);
+    } catch (Exception | LinkageError error) {
+      Log.w(TAG, "removeBond: " + error);
+    }
+  }
+}
