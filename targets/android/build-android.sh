@@ -474,8 +474,7 @@ resolve_framework_package() {
 GEA_HOST_DIR="${GEA_HOST_DIR:-$(resolve_framework_package host)}"
 GEA_ENGINE_DIR="${GEA_ENGINE_DIR:-$(resolve_framework_package engine)}"
 GEA_ELEMENTS_DIR="${GEA_ELEMENTS_DIR:-$(resolve_framework_package elements)}"
-GEA_GEAOS_PACKAGE_DIR="${GEA_GEAOS_PACKAGE_DIR:-$(resolve_framework_package geaos)}"
-export GEA_HOST_DIR GEA_ENGINE_DIR GEA_ELEMENTS_DIR GEA_GEAOS_PACKAGE_DIR
+export GEA_HOST_DIR GEA_ENGINE_DIR GEA_ELEMENTS_DIR
 # shellcheck source=/dev/null
 source "$GEA_CORE_DIR/gea_sources.sh"
 GEA_FW_C_SOURCES=()
